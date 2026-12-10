@@ -121,7 +121,7 @@ banned_packages := {
 # Gives an overall risk label based on component count
 # ============================================================
 
-risk_level := "low" if {
+risk_level := "high" if {
     allow
     count(input.sbom.components) >= 50
 }

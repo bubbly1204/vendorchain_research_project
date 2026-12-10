@@ -57,6 +57,9 @@ export default function AdminSubmissionsPage() {
       } else if (res.partial) {
         setNotice(`DB updated but blockchain failed: ${res.error}`)
         load()
+      } else if (res.rolledBack) {
+        setError(`Blockchain failed and status was rolled back to pending: ${res.error}`)
+        load()
       } else {
         setError(res.error || 'Decision failed')
       }

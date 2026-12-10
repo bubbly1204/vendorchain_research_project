@@ -11,16 +11,20 @@ const channelName = process.env.FABRIC_CHANNEL || 'mychannel';
 const chaincodeName = process.env.FABRIC_CHAINCODE || 'vendorchain';
 const mspId = process.env.FABRIC_MSP_ID || 'Org1MSP';
 const peerEndpoint = process.env.FABRIC_PEER_ENDPOINT || 'localhost:7051';
-const peerHostAlias = 'peer0.org1.example.com';
+const peerHostAlias = process.env.FABRIC_PEER_HOST_ALIAS || 'peer0.org1.example.com';
 
-// Path to the Fabric test network crypto materials in WSL
-const testNetworkPath = path.join(os.homedir(), 'fabric-samples', 'test-network');
-const org1Path = path.join(
-  testNetworkPath,
-  'organizations',
-  'peerOrganizations',
-  'org1.example.com'
-);
+// Path to the Fabric test network crypto materials (override on Windows/custom setups)
+const testNetworkPath =
+  process.env.FABRIC_TEST_NETWORK_DIR ||
+  path.join(os.homedir(), 'fabric-samples', 'test-network');
+const org1Path =
+  process.env.FABRIC_ORG1_PATH ||
+  path.join(
+    testNetworkPath,
+    'organizations',
+    'peerOrganizations',
+    'org1.example.com'
+  );
 
 // Single shared connection reused across all requests.
 // Reset on connection errors so the next call reconnects cleanly.
@@ -38,7 +42,7 @@ async function newGrpcConnection() {
   if (!fs.existsSync(tlsCertPath)) {
     throw new Error(
       `TLS cert not found at ${tlsCertPath}\n` +
-      `Make sure the Fabric test network is running:\n` +
+      `Make sure the Fabric test network is running, or set FABRIC_TEST_NETWORK_DIR / FABRIC_ORG1_PATH in .env:\n` +
       `  cd ~/fabric-samples/test-network\n` +
       `  ./network.sh up createChannel -ca`
     );

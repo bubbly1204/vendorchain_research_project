@@ -16,6 +16,16 @@ const {
   httpRequestDurationSeconds,
 } = require('./metrics');
 
+const {
+  registerVendorOnChain,
+  certifyVendorOnChain,
+  queryVendorFromChain,
+  recordComplianceOnChain,
+  recordPurchaseOnChain,
+  queryPurchaseFromChain,
+  getAuditHistoryFromChain,
+} = require('./fabric-service/blockchain-service');
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 
@@ -92,6 +102,7 @@ app.post('/api/vendor/register', async (req, res) => {
       message: 'Vendor registered on blockchain successfully'
     });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('POST /api/vendor/register error:', error.message);
     res.status(500).json({ error: error.message });
   }
@@ -131,9 +142,11 @@ app.get('/api/vendor/tx/:txId', async (req, res) => {
     }
 
     const vendor = await queryVendorFromChain(vendorId);
+    blockchainCallsTotal.inc({ operation: 'query' });
     console.log(`✓ Resolved tx ${txId} -> vendor ${vendorId}`);
     res.json({ success: true, vendorId, vendor });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('GET /api/vendor/tx/:txId error:', error.message);
     res.status(500).json({ success: false, error: error.message });
   }
@@ -154,8 +167,10 @@ app.get('/api/vendor/:vendorId', async (req, res) => {
     }
 
     const vendor = await queryVendorFromChain(vendorId);
+    blockchainCallsTotal.inc({ operation: 'query' });
     res.json({ success: true, vendor });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('GET /api/vendor/:id error:', error.message);
     res.status(500).json({ error: error.message });
   }
@@ -183,13 +198,10 @@ app.post('/api/compliance/record', async (req, res) => {
     submissionsTotal.inc({ result: opaResult });
     blockchainCallsTotal.inc({ operation: 'compliance' });
 
-    // Recalculate pass rate
-    const passCount = submissionsTotal.hashMap['result:PASS']
-      ? submissionsTotal.hashMap['result:PASS'].value
-      : 0;
-    const failCount = submissionsTotal.hashMap['result:FAIL']
-      ? submissionsTotal.hashMap['result:FAIL'].value
-      : 0;
+    // Recalculate pass rate using prom-client's public get() API
+    const subMetric = await submissionsTotal.get();
+    const passCount = subMetric.values.find((v) => v.labels.result === 'PASS')?.value || 0;
+    const failCount = subMetric.values.find((v) => v.labels.result === 'FAIL')?.value || 0;
     const total = passCount + failCount;
     if (total > 0) {
       compliancePassRate.set(Math.round((passCount / total) * 100));
@@ -217,6 +229,7 @@ app.post('/api/compliance/record', async (req, res) => {
       message: `Compliance result ${opaResult} recorded permanently on blockchain`
     });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('POST /api/compliance/record error:', error.message);
     res.status(500).json({ error: error.message });
   }
@@ -260,6 +273,7 @@ app.post('/api/purchase/record', async (req, res) => {
       message: 'Purchase permanently recorded on blockchain'
     });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('POST /api/purchase/record error:', error.message);
     res.status(500).json({ error: error.message });
   }
@@ -269,8 +283,10 @@ app.post('/api/purchase/record', async (req, res) => {
 app.get('/api/purchase/:purchaseId', async (req, res) => {
   try {
     const purchase = await queryPurchaseFromChain(req.params.purchaseId);
+    blockchainCallsTotal.inc({ operation: 'query' });
     res.json({ success: true, purchase });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('GET /api/purchase/:id error:', error.message);
     res.status(500).json({ error: error.message });
   }
@@ -282,8 +298,10 @@ app.get('/api/purchase/:purchaseId', async (req, res) => {
 app.get('/api/audit/:key', async (req, res) => {
   try {
     const history = await getAuditHistoryFromChain(req.params.key);
+    blockchainCallsTotal.inc({ operation: 'query' });
     res.json({ success: true, history });
   } catch (error) {
+    blockchainErrorsTotal.inc();
     console.error('GET /api/audit/:key error:', error.message);
     res.status(500).json({ error: error.message });
   }
@@ -298,9 +316,13 @@ app.get('/api/admin/submissions', async (req, res) => {
   try {
     const status = (req.query.status || 'all').toString().toLowerCase();
 
+    const productSelect = status !== 'all'
+      ? 'products!inner(name, version, status)'
+      : 'products(name, version, status)';
+
     let query = supabase
       .from('submissions')
-      .select('*, products(name, version, status), vendors(company_name, certificate_status, profiles(full_name))')
+      .select(`*, ${productSelect}, vendors(company_name, certificate_status, profiles(full_name))`)
       .order('created_at', { ascending: false });
 
     if (status !== 'all') {
@@ -401,11 +423,33 @@ app.post('/api/admin/approve', async (req, res) => {
       return res.status(500).json({ success: false, error: vendorError.message });
     }
 
-    // 3. CertifyVendor on the ledger — new transaction every call
+    // 3. CertifyVendor on the ledger — new transaction every call.
+    // If signup skipped RegisterVendor (backend was down), register first as fallback.
     let blockchainResult = null;
     try {
-      blockchainResult = await certifyVendorOnChain(vendorId, certified);
+      try {
+        blockchainResult = await certifyVendorOnChain(vendorId, certified);
+      } catch (firstErr) {
+        if (!/does not exist/i.test(firstErr.message || '')) {
+          throw firstErr;
+        }
+        const { data: vendorRow, error: lookupErr } = await supabase
+          .from('vendors')
+          .select('company_name, profiles(full_name)')
+          .eq('id', vendorId)
+          .single();
+        if (lookupErr || !vendorRow) {
+          throw firstErr;
+        }
+        const vendorName = vendorRow.profiles?.full_name || vendorRow.company_name;
+        await registerVendorOnChain(vendorId, vendorName, vendorRow.company_name, false);
+        vendorRegistrationsTotal.inc();
+        blockchainCallsTotal.inc({ operation: 'register' });
+        blockchainResult = await certifyVendorOnChain(vendorId, certified);
+      }
+      blockchainCallsTotal.inc({ operation: 'certify' });
     } catch (chainError) {
+      blockchainErrorsTotal.inc();
       // ── ROLLBACK: Fabric failed AFTER Supabase was updated ──
       // Revert both rows to 'pending' so no zombie state is left behind.
       console.error('Blockchain certification failed — rolling back Supabase:', chainError.message);

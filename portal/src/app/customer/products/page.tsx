@@ -39,6 +39,7 @@ export default function BrowseProductsPage() {
         .insert({
           customer_id: user.id,
           product_id: product.id,
+          vendor_id: product.vendor_id,
           amount: product.price,
         })
         .select()

@@ -37,13 +37,23 @@ export async function POST(request: NextRequest) {
     })
     const data = await res.json()
 
-    if (!res.ok) {
-      throw new Error(data.error || `Backend responded ${res.status}`)
+    // 207 = DB updated but the Fabric leg failed — surface it to the UI
+    if (res.status === 207) {
+      return NextResponse.json({ ...data, partial: true }, { status: 207 })
     }
 
-    // 207 = DB updated but the Fabric leg failed — surface it to the UI
-    const status = res.status === 207 ? 207 : 200
-    return NextResponse.json(data, { status })
+    if (!res.ok) {
+      return NextResponse.json(
+        {
+          ...data,
+          success: false,
+          error: data.error || `Backend responded ${res.status}`,
+        },
+        { status: res.status }
+      )
+    }
+
+    return NextResponse.json(data, { status: 200 })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error'
     console.error('[/api/admin/approve]', message)

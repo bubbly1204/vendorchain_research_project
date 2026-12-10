@@ -12,6 +12,7 @@ export default function AdminVendorsPage() {
   const [loading, setLoading] = useState(true)
   const [updating, setUpdating] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
   const supabase = createClient()
 
   const load = useCallback(async () => {
@@ -40,14 +41,21 @@ export default function AdminVendorsPage() {
   async function updateCertStatus(vendorId: string, action: 'approve' | 'reject') {
     setUpdating(vendorId)
     setNotice('')
+    setError('')
     try {
       const res = await approveOrRejectSubmission(vendorId, action)
       if (res.success) {
         setNotice(`${action === 'approve' ? 'Approved' : 'Rejected'} — chain tx ${res.transactionId?.slice(0, 20)}...`)
+      } else if (res.partial) {
+        setNotice(`DB updated, blockchain failed: ${res.error}`)
+      } else if (res.rolledBack) {
+        setError(`Blockchain failed and status was rolled back to pending: ${res.error}`)
       } else {
-        setNotice(res.error || (res.partial ? 'DB updated, blockchain failed' : 'Action failed'))
+        setError(res.error || 'Action failed')
       }
       await load()
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Action failed')
     } finally {
       setUpdating(null)
     }
@@ -62,6 +70,11 @@ export default function AdminVendorsPage() {
         {notice && (
           <div className="bg-green-50 border border-green-200 text-green-700 text-sm px-4 py-3 rounded-lg mb-6">
             {notice}
+          </div>
+        )}
+        {error && (
+          <div className="bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3 rounded-lg mb-6">
+            {error}
           </div>
         )}
 

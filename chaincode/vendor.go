@@ -14,6 +14,16 @@ type SmartContract struct {
 	contractapi.Contract
 }
 
+// txTime returns the deterministic transaction proposal timestamp so all
+// endorsing peers agree on the exact same value.
+func txTime(ctx contractapi.TransactionContextInterface) (string, error) {
+	ts, err := ctx.GetStub().GetTxTimestamp()
+	if err != nil || ts == nil {
+		return "", fmt.Errorf("transaction timestamp unavailable: %v", err)
+	}
+	return time.Unix(ts.Seconds, int64(ts.Nanos)).UTC().Format(time.RFC3339), nil
+}
+
 // Vendor is the shape of every vendor record stored on the blockchain
 type Vendor struct {
 	VendorID  string `json:"vendorID"`
@@ -51,13 +61,18 @@ func (s *SmartContract) RegisterVendor(
 		return fmt.Errorf("vendor %s already exists on the ledger", vendorID)
 	}
 
+	now, err := txTime(ctx)
+	if err != nil {
+		return err
+	}
+
 	// Build the vendor object with all their details
 	vendor := Vendor{
 		VendorID:  vendorID,
 		Name:      name,
 		Company:   company,
 		Certified: certified,
-		Timestamp: time.Now().Format(time.RFC3339),
+		Timestamp: now,
 	}
 
 	// Convert the vendor object to JSON so the blockchain can store it
@@ -116,9 +131,14 @@ func (s *SmartContract) CertifyVendor(
 		return "", fmt.Errorf("certified must be 'true' or 'false', got %q", certified)
 	}
 
+	now, err := txTime(ctx)
+	if err != nil {
+		return "", err
+	}
+
 	// Apply the change and stamp the new timestamp
 	existing.Certified = newState
-	existing.Timestamp = time.Now().Format(time.RFC3339)
+	existing.Timestamp = now
 
 	vendorJSON, err := json.Marshal(existing)
 	if err != nil {
@@ -162,13 +182,27 @@ func (s *SmartContract) RecordCompliance(
 		return fmt.Errorf("cannot record compliance: vendor %s not found on chain: %v", vendorID, err)
 	}
 
+	// Guard against duplicate recordIDs / replay overwrites
+	existingRecord, err := ctx.GetStub().GetState(recordID)
+	if err != nil {
+		return fmt.Errorf("failed to read compliance record %s: %v", recordID, err)
+	}
+	if existingRecord != nil {
+		return fmt.Errorf("compliance record %s already exists", recordID)
+	}
+
+	now, err := txTime(ctx)
+	if err != nil {
+		return err
+	}
+
 	record := ComplianceRecord{
 		RecordID:    recordID,
 		VendorID:    vendorID,
 		SBOMHash:    sbomHash,
 		OPAResult:   opaResult,
 		AIRiskScore: aiRiskScore,
-		Timestamp:   time.Now().Format(time.RFC3339),
+		Timestamp:   now,
 	}
 
 	recordJSON, err := json.Marshal(record)
@@ -193,7 +227,7 @@ func (s *SmartContract) GetAuditHistory(
 	}
 	defer iterator.Close()
 
-	var history []map[string]interface{}
+	history := []map[string]interface{}{}
 
 	for iterator.HasNext() {
 		entry, err := iterator.Next()
@@ -238,13 +272,27 @@ func (s *SmartContract) RecordPurchase(
 	amount string,
 ) error {
 
+	// Guard against duplicate purchaseIDs / replay overwrites
+	existingPurchase, err := ctx.GetStub().GetState(purchaseID)
+	if err != nil {
+		return fmt.Errorf("failed to read purchase %s: %v", purchaseID, err)
+	}
+	if existingPurchase != nil {
+		return fmt.Errorf("purchase %s already exists", purchaseID)
+	}
+
+	now, err := txTime(ctx)
+	if err != nil {
+		return err
+	}
+
 	purchase := Purchase{
 		PurchaseID: purchaseID,
 		CustomerID: customerID,
 		ProductID:  productID,
 		VendorID:   vendorID,
 		Amount:     amount,
-		Timestamp:  time.Now().Format(time.RFC3339),
+		Timestamp:  now,
 	}
 
 	purchaseJSON, err := json.Marshal(purchase)
