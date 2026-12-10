@@ -546,7 +546,7 @@ app.get('/api/customer/purchases/:customerId', async (req, res) => {
 
     const { data, error } = await supabase
       .from('purchases')
-      .select('*, products(name, version), vendors(company_name)')
+      .select('*, products(name, version, vendor_id, vendors(company_name))')
       .eq('customer_id', customerId)
       .order('created_at', { ascending: false });
 
@@ -584,7 +584,6 @@ app.post('/api/customer/purchase', async (req, res) => {
       .insert({
         customer_id: customerId,
         product_id: product.id,
-        vendor_id: product.vendor_id,
         amount: product.price,
       })
       .select()
@@ -635,6 +634,35 @@ app.post('/api/customer/purchase', async (req, res) => {
 
 // ── START SERVER ──────────────────────────────────────────────
 
+async function syncMetricsFromSupabase() {
+  try {
+    const [vendorsRes, passRes, failRes, purchasesRes] = await Promise.all([
+      supabase.from('vendors').select('*', { count: 'exact', head: true }),
+      supabase.from('submissions').select('*', { count: 'exact', head: true }).eq('opa_result', 'PASS'),
+      supabase.from('submissions').select('*', { count: 'exact', head: true }).eq('opa_result', 'FAIL'),
+      supabase.from('purchases').select('*', { count: 'exact', head: true }),
+    ]);
+
+    const vendorCount = vendorsRes.count || 0;
+    const passCount = passRes.count || 0;
+    const failCount = failRes.count || 0;
+    const purchaseCount = purchasesRes.count || 0;
+    const totalSubs = passCount + failCount;
+
+    if (vendorCount > 0) vendorRegistrationsTotal.inc(vendorCount);
+    if (passCount > 0) submissionsTotal.inc({ result: 'PASS' }, passCount);
+    if (failCount > 0) submissionsTotal.inc({ result: 'FAIL' }, failCount);
+    if (purchaseCount > 0) purchasesTotal.inc(purchaseCount);
+    compliancePassRate.set(totalSubs > 0 ? Math.round((passCount / totalSubs) * 100) : 0);
+
+    console.log(
+      `✓ Synced Prometheus metrics from Supabase (vendors=${vendorCount}, pass=${passCount}, fail=${failCount}, purchases=${purchaseCount})`
+    );
+  } catch (err) {
+    console.warn('Could not seed initial metrics from Supabase:', err.message);
+  }
+}
+
 app.listen(PORT, () => {
   console.log('\n================================================');
   console.log(`   VendorChain Backend API`);
@@ -646,6 +674,7 @@ app.listen(PORT, () => {
   console.log(`   Purchase    : http://localhost:${PORT}/api/purchase`);
   console.log(`   Audit       : http://localhost:${PORT}/api/audit`);
   console.log('================================================\n');
+  syncMetricsFromSupabase();
 });
 
 module.exports = app;

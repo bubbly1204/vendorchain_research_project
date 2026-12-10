@@ -66,7 +66,7 @@ export default function CustomerPurchasesPage() {
                 {purchases.map((p) => (
                   <tr key={p.id} className="hover:bg-gray-50">
                     <td className="px-4 py-3 font-medium text-gray-900">{p.products?.name || '—'}</td>
-                    <td className="px-4 py-3 text-gray-600">{p.vendors?.company_name || '—'}</td>
+                    <td className="px-4 py-3 text-gray-600">{p.products?.vendors?.company_name || p.vendors?.company_name || '—'}</td>
                     <td className="px-4 py-3 font-semibold text-gray-900">
                       {p.amount > 0 ? `₹${p.amount}` : 'Free'}
                     </td>

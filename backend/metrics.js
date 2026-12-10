@@ -28,6 +28,10 @@ const submissionsTotal = new client.Counter({
   registers: [register],
 });
 
+// Pre-initialize label series so Grafana displays 0 instead of "No data"
+submissionsTotal.inc({ result: 'PASS' }, 0);
+submissionsTotal.inc({ result: 'FAIL' }, 0);
+
 // ── COMPLIANCE METRICS ────────────────────────────────────────
 
 // Pass rate as a gauge (a number that goes up and down, not just up)
