@@ -1,6 +1,5 @@
 # Ignore Go vendor directory
 /chaincode/vendor/
-**/vendor/
 
 # Ignore test-network channel artifacts and crypto material
 /channel-artifacts/
@@ -22,3 +21,5 @@ keys/*.b64
 # Ignore node_modules directories
 node_modules/
 backend/node_modules/
+
+*.tar.gz

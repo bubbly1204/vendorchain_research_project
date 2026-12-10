@@ -7,6 +7,7 @@ const {
   queryVendorFromChain,
   recordComplianceOnChain,
   recordPurchaseOnChain,
+  queryPurchaseFromChain,
   getAuditHistoryFromChain
 } = require('./fabric-service/blockchain-service');
 
@@ -16,10 +17,13 @@ async function runTests() {
   console.log('================================================\n');
 
   try {
+    // Unique ID per run so the test can be re-run without "already exists" errors
+    const vendorId = `vendor_test_${Date.now()}`;
+
     // Test 1: Register a vendor
     console.log('Test 1: Registering vendor on blockchain...');
     const reg = await registerVendorOnChain(
-      'vendor_test_001',
+      vendorId,
       'TestCorp Industries',
       'TestCorp Pvt Ltd',
       true
@@ -28,7 +32,7 @@ async function runTests() {
 
     // Test 2: Query the vendor back
     console.log('\nTest 2: Querying vendor from blockchain...');
-    const vendor = await queryVendorFromChain('vendor_test_001');
+    const vendor = await queryVendorFromChain(vendorId);
     console.log('  ✓ Vendor found on blockchain:');
     console.log('    VendorID  :', vendor.vendorID);
     console.log('    Name      :', vendor.name);
@@ -39,7 +43,7 @@ async function runTests() {
     // Test 3: Record a compliance result
     console.log('\nTest 3: Recording compliance result...');
     const compliance = await recordComplianceOnChain(
-      'vendor_test_001',
+      vendorId,
       'abc123sbomhash456def789',
       'PASS',
       'low'
@@ -52,15 +56,26 @@ async function runTests() {
     const purchase = await recordPurchaseOnChain(
       'customer_001',
       'product_001',
-      'vendor_test_001',
+      vendorId,
       '99.99'
     );
     console.log('  ✓', purchase.message);
     console.log('    Purchase ID :', purchase.purchaseId);
 
-    // Test 5: Get audit history
-    console.log('\nTest 5: Fetching audit history...');
-    const history = await getAuditHistoryFromChain('vendor_test_001');
+    // Test 5: Query the purchase back
+    console.log('\nTest 5: Querying purchase from blockchain...');
+    const queriedPurchase = await queryPurchaseFromChain(purchase.purchaseId);
+    console.log('  ✓ Purchase found on blockchain:');
+    console.log('    Purchase ID :', queriedPurchase.purchaseID);
+    console.log('    Customer ID :', queriedPurchase.customerID);
+    console.log('    Product ID  :', queriedPurchase.productID);
+    console.log('    Vendor ID   :', queriedPurchase.vendorID);
+    console.log('    Amount      :', queriedPurchase.amount);
+    console.log('    Timestamp   :', queriedPurchase.timestamp);
+
+    // Test 6: Get audit history
+    console.log('\nTest 6: Fetching audit history...');
+    const history = await getAuditHistoryFromChain(vendorId);
     console.log(`  ✓ Found ${history.length} blockchain history entries`);
     if (history.length > 0) {
       console.log('    Latest TX ID :', history[0].txID);

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/hyperledger/fabric-contract-api-go/contractapi"
@@ -94,6 +95,57 @@ func (s *SmartContract) QueryVendor(
 	return &vendor, nil
 }
 
+// CertifyVendor flips the Certified flag on an existing vendor record.
+// Every call commits a NEW transaction to the ledger (new txID), and the
+// updated record is the current state at that key.
+func (s *SmartContract) CertifyVendor(
+	ctx contractapi.TransactionContextInterface,
+	vendorID string,
+	certified string,
+) (string, error) {
+
+	// Load the existing vendor from the ledger (fails if it was never registered)
+	existing, err := s.QueryVendor(ctx, vendorID)
+	if err != nil {
+		return "", err
+	}
+
+	// certified arrives as a string like "true"/"false" from the gateway SDK
+	newState, err := strconv.ParseBool(certified)
+	if err != nil {
+		return "", fmt.Errorf("certified must be 'true' or 'false', got %q", certified)
+	}
+
+	// Apply the change and stamp the new timestamp
+	existing.Certified = newState
+	existing.Timestamp = time.Now().Format(time.RFC3339)
+
+	vendorJSON, err := json.Marshal(existing)
+	if err != nil {
+		return "", fmt.Errorf("failed to convert vendor to JSON: %v", err)
+	}
+
+	// PutState = commit a NEW version of this key to the ledger.
+	// GetHistoryForKey will show "certified:false" followed by "certified:true".
+	if err := ctx.GetStub().PutState(vendorID, vendorJSON); err != nil {
+		return "", fmt.Errorf("failed to update vendor on the ledger: %v", err)
+	}
+
+	txID := ctx.GetStub().GetTxID()
+	result, err := json.Marshal(map[string]interface{}{
+		"vendorID":  vendorID,
+		"certified": newState,
+		"txID":      txID,
+		"value":     string(vendorJSON),
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to build response: %v", err)
+	}
+
+	fmt.Printf("✓ Vendor %s certified=%v committed in tx %s\n", vendorID, newState, txID)
+	return string(result), nil
+}
+
 // RecordCompliance saves a pass/fail compliance result to the blockchain
 func (s *SmartContract) RecordCompliance(
 	ctx contractapi.TransactionContextInterface,
@@ -103,6 +155,12 @@ func (s *SmartContract) RecordCompliance(
 	opaResult string,
 	aiRiskScore int,
 ) error {
+
+	// Refuse to record compliance for a vendor that was never registered on
+	// the ledger — prevents orphan compliance records under unregistered ids.
+	if _, err := s.QueryVendor(ctx, vendorID); err != nil {
+		return fmt.Errorf("cannot record compliance: vendor %s not found on chain: %v", vendorID, err)
+	}
 
 	record := ComplianceRecord{
 		RecordID:    recordID,

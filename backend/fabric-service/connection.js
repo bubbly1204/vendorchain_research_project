@@ -22,6 +22,10 @@ const org1Path = path.join(
   'org1.example.com'
 );
 
+// Single shared connection reused across all requests.
+// Reset on connection errors so the next call reconnects cleanly.
+let sharedConnection = null;
+
 async function newGrpcConnection() {
   const tlsCertPath = path.join(
     org1Path,
@@ -49,17 +53,31 @@ async function newGrpcConnection() {
 }
 
 async function newIdentity() {
-  const certPath = path.join(
+  const signcertsPath = path.join(
     org1Path,
     'users',
     'User1@org1.example.com',
     'msp',
-    'signcerts',
-    'User1@org1.example.com-cert.pem'
+    'signcerts'
   );
 
-  if (!fs.existsSync(certPath)) {
-    throw new Error(`User cert not found at ${certPath}`);
+  const cryptogenCert = path.join(
+    signcertsPath,
+    'User1@org1.example.com-cert.pem'
+  );
+  const caCert = path.join(signcertsPath, 'cert.pem');
+
+  const certPath = fs.existsSync(cryptogenCert)
+    ? cryptogenCert
+    : fs.existsSync(caCert)
+      ? caCert
+      : null;
+
+  if (!certPath) {
+    throw new Error(
+      `User cert not found in ${signcertsPath}\n` +
+      `Expected either User1@org1.example.com-cert.pem (cryptogen) or cert.pem (CA mode)`
+    );
   }
 
   const credentials = fs.readFileSync(certPath);
@@ -107,4 +125,43 @@ async function connectToFabric() {
   return { gateway, client };
 }
 
-module.exports = { connectToFabric, channelName, chaincodeName };
+// Returns the shared connection, creating it on first use
+async function getConnection() {
+  if (!sharedConnection) {
+    sharedConnection = await connectToFabric();
+  }
+  return sharedConnection;
+}
+
+// Closes the shared connection so the next call reconnects
+function resetConnection() {
+  if (sharedConnection) {
+    try { sharedConnection.gateway.close(); } catch (e) { /* ignore */ }
+    try { sharedConnection.client.close(); } catch (e) { /* ignore */ }
+    sharedConnection = null;
+  }
+}
+
+function isConnectionError(error) {
+  return /UNAVAILABLE|UNREACHABLE|ECONNRESET|ECONNREFUSED|deadline/i.test(
+    error.message || ''
+  );
+}
+
+// Runs a transaction against the chaincode using the shared connection
+async function withFabric(fn) {
+  const conn = await getConnection();
+  try {
+    const network = conn.gateway.getNetwork(channelName);
+    const contract = network.getContract(chaincodeName);
+    return await fn(contract);
+  } catch (error) {
+    if (isConnectionError(error)) {
+      console.warn('Fabric connection error — will reconnect on next call:', error.message);
+      resetConnection();
+    }
+    throw error;
+  }
+}
+
+module.exports = { connectToFabric, getConnection, withFabric, channelName, chaincodeName };

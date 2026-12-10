@@ -6,12 +6,15 @@ const cors = require('cors');
 const { createClient } = require('@supabase/supabase-js');
 
 const {
-  registerVendorOnChain,
-  queryVendorFromChain,
-  recordComplianceOnChain,
-  recordPurchaseOnChain,
-  getAuditHistoryFromChain
-} = require('./fabric-service/blockchain-service');
+  register,
+  vendorRegistrationsTotal,
+  submissionsTotal,
+  compliancePassRate,
+  purchasesTotal,
+  blockchainCallsTotal,
+  blockchainErrorsTotal,
+  httpRequestDurationSeconds,
+} = require('./metrics');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -24,6 +27,31 @@ const supabase = createClient(
 
 app.use(cors());
 app.use(express.json());
+
+// Middleware: time every incoming HTTP request
+app.use((req, res, next) => {
+  const end = httpRequestDurationSeconds.startTimer();
+  res.on('finish', () => {
+    end({
+      method: req.method,
+      route: req.route ? req.route.path : req.path,
+      status_code: res.statusCode,
+    });
+  });
+  next();
+});
+
+// ── METRICS ENDPOINT ──────────────────────────────────────────
+// Prometheus scrapes this URL every 15 seconds
+
+app.get('/metrics', async (req, res) => {
+  try {
+    res.set('Content-Type', register.contentType);
+    res.end(await register.metrics());
+  } catch (error) {
+    res.status(500).end(error.message);
+  }
+});
 
 // ── HEALTH CHECK ─────────────────────────────────────────────
 
@@ -48,20 +76,15 @@ app.post('/api/vendor/register', async (req, res) => {
       });
     }
 
-    // Write to blockchain first
+    // Write to blockchain first. Vendors start uncertified — the admin must
+    // explicitly approve the certificate via POST /api/admin/approve.
     const blockchainResult = await registerVendorOnChain(
-      vendorId, name, company, certified ?? true
+      vendorId, name, company, certified ?? false
     );
 
-    // Update vendor record in Supabase
-    if (profileId) {
-      const { error } = await supabase
-        .from('vendors')
-        .update({ certificate_status: 'approved' })
-        .eq('profile_id', profileId);
-
-      if (error) console.error('Supabase vendor update error:', error.message);
-    }
+    // Increment metrics
+    vendorRegistrationsTotal.inc();
+    blockchainCallsTotal.inc({ operation: 'register' });  
 
     res.json({
       success: true,
@@ -74,10 +97,63 @@ app.post('/api/vendor/register', async (req, res) => {
   }
 });
 
-// Query vendor from blockchain
+// Resolve a Fabric tx ID hash to its vendor UUID via Supabase (blockchain_tx_id),
+// then return the ledger record for the resolved UUID.
+// Searching the ledger by raw txid fails — QueryVendor keys vendors by UUID.
+app.get('/api/vendor/tx/:txId', async (req, res) => {
+  try {
+    const txId = req.params.txId;
+
+    // The approve flow writes the same hash to the vendors row and the product row
+    let vendorId = null;
+    const { data: vendorRow } = await supabase
+      .from('vendors')
+      .select('id')
+      .eq('blockchain_tx_id', txId)
+      .maybeSingle();
+
+    if (vendorRow?.id) {
+      vendorId = vendorRow.id;
+    } else {
+      const { data: productRow } = await supabase
+        .from('products')
+        .select('vendor_id')
+        .eq('blockchain_tx_id', txId)
+        .maybeSingle();
+      if (productRow?.vendor_id) vendorId = productRow.vendor_id;
+    }
+
+    if (!vendorId) {
+      return res.status(404).json({
+        success: false,
+        error: `No vendor or product record found for tx ${txId}`
+      });
+    }
+
+    const vendor = await queryVendorFromChain(vendorId);
+    console.log(`✓ Resolved tx ${txId} -> vendor ${vendorId}`);
+    res.json({ success: true, vendorId, vendor });
+  } catch (error) {
+    console.error('GET /api/vendor/tx/:txId error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Query vendor from blockchain. Only vendor UUIDs are valid ledger keys —
+// a Fabric tx hash here would produce a cryptic "vendor does not exist" error.
 app.get('/api/vendor/:vendorId', async (req, res) => {
   try {
-    const vendor = await queryVendorFromChain(req.params.vendorId);
+    const vendorId = req.params.vendorId;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(vendorId);
+
+    if (!isUuid) {
+      return res.status(400).json({
+        success: false,
+        error: `'${vendorId}' is not a vendor UUID. If you have a transaction hash, use /api/vendor/tx/:txId instead.`
+      });
+    }
+
+    const vendor = await queryVendorFromChain(vendorId);
     res.json({ success: true, vendor });
   } catch (error) {
     console.error('GET /api/vendor/:id error:', error.message);
@@ -103,7 +179,25 @@ app.post('/api/compliance/record', async (req, res) => {
       vendorId, sbomHash, opaResult, riskLevel
     );
 
-    // Update submission in Supabase with blockchain record ID
+    // Increment metrics
+    submissionsTotal.inc({ result: opaResult });
+    blockchainCallsTotal.inc({ operation: 'compliance' });
+
+    // Recalculate pass rate
+    const passCount = submissionsTotal.hashMap['result:PASS']
+      ? submissionsTotal.hashMap['result:PASS'].value
+      : 0;
+    const failCount = submissionsTotal.hashMap['result:FAIL']
+      ? submissionsTotal.hashMap['result:FAIL'].value
+      : 0;
+    const total = passCount + failCount;
+    if (total > 0) {
+      compliancePassRate.set(Math.round((passCount / total) * 100));
+    }
+
+    // Update submission in Supabase with blockchain record ID.
+    // NOTE: the product is deliberately NOT auto-marked 'compliant' here —
+    // uploads stay 'pending' until the admin reviews them via /api/admin/approve.
     if (submissionId) {
       const { error } = await supabase
         .from('submissions')
@@ -115,25 +209,6 @@ app.post('/api/compliance/record', async (req, res) => {
         .eq('id', submissionId);
 
       if (error) console.error('Supabase submission update error:', error.message);
-
-      // If compliance passed, mark the product as compliant
-      if (opaResult === 'PASS') {
-        const { data: submission } = await supabase
-          .from('submissions')
-          .select('product_id')
-          .eq('id', submissionId)
-          .single();
-
-        if (submission?.product_id) {
-          await supabase
-            .from('products')
-            .update({
-              status: 'compliant',
-              blockchain_tx_id: blockchainResult.recordId
-            })
-            .eq('id', submission.product_id);
-        }
-      }
     }
 
     res.json({
@@ -165,6 +240,10 @@ app.post('/api/purchase/record', async (req, res) => {
       customerId, productId, vendorId, amount
     );
 
+    // Increment metrics
+    purchasesTotal.inc();
+    blockchainCallsTotal.inc({ operation: 'purchase' });
+
     // Update purchase in Supabase with blockchain purchase ID
     if (supabasePurchaseId) {
       const { error } = await supabase
@@ -186,6 +265,17 @@ app.post('/api/purchase/record', async (req, res) => {
   }
 });
 
+// Query purchase from blockchain
+app.get('/api/purchase/:purchaseId', async (req, res) => {
+  try {
+    const purchase = await queryPurchaseFromChain(req.params.purchaseId);
+    res.json({ success: true, purchase });
+  } catch (error) {
+    console.error('GET /api/purchase/:id error:', error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // ── AUDIT ROUTES ──────────────────────────────────────────────
 
 // Get full audit trail for any key from the blockchain
@@ -196,6 +286,189 @@ app.get('/api/audit/:key', async (req, res) => {
   } catch (error) {
     console.error('GET /api/audit/:key error:', error.message);
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ── ADMIN ROUTES ─────────────────────────────────────────────
+
+// All pending vendor product submissions across ALL vendors.
+// Uses the service-role Supabase client, so it bypasses Row Level Security on purpose.
+// ?status=pending | approved | rejected | compliant | non_compliant | all
+app.get('/api/admin/submissions', async (req, res) => {
+  try {
+    const status = (req.query.status || 'all').toString().toLowerCase();
+
+    let query = supabase
+      .from('submissions')
+      .select('*, products(name, version, status), vendors(company_name, certificate_status, profiles(full_name))')
+      .order('created_at', { ascending: false });
+
+    if (status !== 'all') {
+      query = query.eq('products.status', status);
+    }
+
+    const { data, error } = await query;
+    if (error) throw new Error(`Supabase query failed: ${error.message}`);
+
+    console.log(`✓ Admin: GET ${data?.length ?? 0} submission(s) [status=${status}]`);
+    res.json({ success: true, submissions: data || [] });
+  } catch (error) {
+    console.error('GET /api/admin/submissions error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// High-level counts for the admin dashboard
+app.get('/api/admin/stats', async (req, res) => {
+  try {
+    const [
+      vendors, pendingVendors,
+      submissions, passedSubs,
+      products, pendingProducts, verifiedProducts,
+      purchases
+    ] = await Promise.all([
+      supabase.from('vendors').select('*', { count: 'exact', head: true }),
+      supabase.from('vendors').select('*', { count: 'exact', head: true }).eq('certificate_status', 'pending'),
+      supabase.from('submissions').select('*', { count: 'exact', head: true }),
+      supabase.from('submissions').select('*', { count: 'exact', head: true }).eq('opa_result', 'PASS'),
+      supabase.from('products').select('*', { count: 'exact', head: true }),
+      supabase.from('products').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
+      supabase.from('products').select('*', { count: 'exact', head: true }).in('status', ['approved', 'compliant']),
+      supabase.from('purchases').select('*', { count: 'exact', head: true }),
+    ]);
+
+    const total = submissions.count || 0;
+    const passed = passedSubs.count || 0;
+
+    res.json({
+      success: true,
+      stats: {
+        totalVendors: vendors.count || 0,
+        pendingVendors: pendingVendors.count || 0,
+        totalSubmissions: total,
+        pendingSubmissions: pendingProducts.count || 0,
+        passRate: total > 0 ? Math.round((passed / total) * 100) : 0,
+        totalProducts: products.count || 0,
+        verifiedProducts: verifiedProducts.count || 0,
+        totalPurchases: purchases.count || 0,
+      }
+    });
+  } catch (error) {
+    console.error('GET /api/admin/stats error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Admin approve/reject:
+//  1) Update product status (approved -> visible to customers / rejected -> blocked)
+//  2) Update vendor certificate status
+//  3) Commit certification change to Hyperledger Fabric (new tx ID per call)
+//  If step 3 fails, both Supabase rows are ROLLED BACK to 'pending' (tx -> NULL).
+app.post('/api/admin/approve', async (req, res) => {
+  try {
+    const { submissionId, productId, vendorId, action } = req.body;
+
+    if (!vendorId || !['approve', 'reject'].includes(action)) {
+      return res.status(400).json({
+        success: false,
+        error: 'vendorId and action ("approve" | "reject") are required'
+      });
+    }
+
+    const certified = action === 'approve';
+    const productStatus = certified ? 'approved' : 'rejected';
+    const vendorStatus = certified ? 'approved' : 'rejected';
+
+    // 1. Product status in Supabase
+    if (productId) {
+      const { error } = await supabase
+        .from('products')
+        .update({ status: productStatus })
+        .eq('id', productId);
+      if (error) {
+        console.error('Supabase product update error:', error.message);
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    }
+
+    // 2. Vendor certificate status in Supabase
+    const { error: vendorError } = await supabase
+      .from('vendors')
+      .update({ certificate_status: vendorStatus })
+      .eq('id', vendorId);
+    if (vendorError) {
+      console.error('Supabase vendor update error:', vendorError.message);
+      return res.status(500).json({ success: false, error: vendorError.message });
+    }
+
+    // 3. CertifyVendor on the ledger — new transaction every call
+    let blockchainResult = null;
+    try {
+      blockchainResult = await certifyVendorOnChain(vendorId, certified);
+    } catch (chainError) {
+      // ── ROLLBACK: Fabric failed AFTER Supabase was updated ──
+      // Revert both rows to 'pending' so no zombie state is left behind.
+      console.error('Blockchain certification failed — rolling back Supabase:', chainError.message);
+
+      const rollbackErrors = [];
+      if (productId) {
+        const { error: rb } = await supabase
+          .from('products')
+          .update({ status: 'pending', blockchain_tx_id: null })
+          .eq('id', productId);
+        if (rb) rollbackErrors.push(`product rollback: ${rb.message}`);
+      }
+      const { error: vb } = await supabase
+        .from('vendors')
+        .update({ certificate_status: 'pending', blockchain_tx_id: null })
+        .eq('id', vendorId);
+      if (vb) rollbackErrors.push(`vendor rollback: ${vb.message}`);
+      if (rollbackErrors.length) console.error('Rollback incomplete:', rollbackErrors.join('; '));
+
+      console.log(`↩︎ Rolled back product=${productId ?? '-'} and vendor=${vendorId} to 'pending'`);
+      return res.status(500).json({
+        success: false,
+        rolledBack: rollbackErrors.length === 0,
+        error: `Blockchain certification failed and Supabase was reset to 'pending': ${chainError.message}`,
+        action,
+        vendorId
+      });
+    }
+
+    // 4. Persist the new blockchain tx ID on the product for audit lookups
+    if (productId && blockchainResult?.txId) {
+      const { error: txError } = await supabase
+        .from('products')
+        .update({ blockchain_tx_id: blockchainResult.txId })
+        .eq('id', productId);
+      if (txError) console.error('Supabase tx backfill error:', txError.message);
+    }
+
+    // 4a. Persist the Fabric transaction ID hash on the vendors row
+    // Error is logged only — the ledger commit already succeeded, so the
+    // success response must not be disrupted by a DB hygiene failure.
+    if (blockchainResult?.txId) {
+      const { error: vendorTxError } = await supabase
+        .from('vendors')
+        .update({
+          certificate_status: action === 'approve' ? 'approved' : 'rejected',
+          blockchain_tx_id: blockchainResult.txId
+        })
+        .eq('id', vendorId);
+      if (vendorTxError) console.error('Supabase vendor tx backfill error:', vendorTxError.message);
+    }
+
+    console.log(`✓ Admin ${action} vendor=${vendorId} — committed tx ${blockchainResult.txId}`);
+    res.json({
+      success: true,
+      message: `Vendor ${certified ? 'approved and certified' : 'rejected and decertified'} on the blockchain`,
+      action,
+      transactionId: blockchainResult.txId,
+      blockchain: blockchainResult
+    });
+  } catch (error) {
+    console.error('POST /api/admin/approve error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
