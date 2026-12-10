@@ -94,3 +94,24 @@ export async function getAdminStats() {
   const res = await fetch(`${BACKEND_URL}/api/admin/stats`)
   return res.json()
 }
+
+// ── CUSTOMER PIPELINE ────────────────────────────────────────
+
+export async function getCustomerProducts() {
+  const res = await fetch('/api/customer/products', { cache: 'no-store' })
+  return res.json()
+}
+
+export async function getCustomerPurchases() {
+  const res = await fetch('/api/customer/purchases', { cache: 'no-store' })
+  return res.json()
+}
+
+export async function createCustomerPurchase(productId: string) {
+  const res = await fetch('/api/customer/purchase', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ productId }),
+  })
+  return res.json()
+}

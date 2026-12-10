@@ -516,6 +516,123 @@ app.post('/api/admin/approve', async (req, res) => {
   }
 });
 
+// ── CUSTOMER ROUTES ───────────────────────────────────────────
+// Uses service-role Supabase client so RLS on products/vendors never hides
+// admin-approved products or vendor company names from customers.
+
+app.get('/api/customer/products', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('products')
+      .select('*, vendors(company_name)')
+      .in('status', ['approved', 'compliant'])
+      .order('created_at', { ascending: false });
+
+    if (error) throw new Error(`Supabase query failed: ${error.message}`);
+    res.json({ success: true, products: data || [] });
+  } catch (error) {
+    console.error('GET /api/customer/products error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/customer/purchases/:customerId', async (req, res) => {
+  try {
+    const { customerId } = req.params;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(customerId);
+    if (!isUuid) {
+      return res.status(400).json({ success: false, error: 'Valid customerId UUID is required' });
+    }
+
+    const { data, error } = await supabase
+      .from('purchases')
+      .select('*, products(name, version), vendors(company_name)')
+      .eq('customer_id', customerId)
+      .order('created_at', { ascending: false });
+
+    if (error) throw new Error(`Supabase query failed: ${error.message}`);
+    res.json({ success: true, purchases: data || [] });
+  } catch (error) {
+    console.error('GET /api/customer/purchases/:customerId error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/customer/purchase', async (req, res) => {
+  try {
+    const { customerId, productId } = req.body;
+    if (!customerId || !productId) {
+      return res.status(400).json({ success: false, error: 'customerId and productId are required' });
+    }
+
+    const { data: product, error: productError } = await supabase
+      .from('products')
+      .select('id, name, vendor_id, price, status')
+      .eq('id', productId)
+      .single();
+
+    if (productError || !product) {
+      return res.status(404).json({ success: false, error: 'Product not found' });
+    }
+
+    if (!['approved', 'compliant'].includes(product.status)) {
+      return res.status(400).json({ success: false, error: 'Product is not approved for purchase' });
+    }
+
+    const { data: purchase, error: purchaseError } = await supabase
+      .from('purchases')
+      .insert({
+        customer_id: customerId,
+        product_id: product.id,
+        vendor_id: product.vendor_id,
+        amount: product.price,
+      })
+      .select()
+      .single();
+
+    if (purchaseError || !purchase) {
+      throw new Error(purchaseError?.message || 'Failed to record purchase in database');
+    }
+
+    let chainRecorded = false;
+    let blockchainResult = null;
+    try {
+      blockchainResult = await recordPurchaseOnChain(
+        customerId,
+        product.id,
+        product.vendor_id,
+        product.price
+      );
+      purchasesTotal.inc();
+      blockchainCallsTotal.inc({ operation: 'purchase' });
+      chainRecorded = true;
+
+      const { error: updateErr } = await supabase
+        .from('purchases')
+        .update({ blockchain_tx_id: blockchainResult.purchaseId })
+        .eq('id', purchase.id);
+      if (updateErr) console.error('Supabase purchase tx update error:', updateErr.message);
+      purchase.blockchain_tx_id = blockchainResult.purchaseId;
+    } catch (chainErr) {
+      blockchainErrorsTotal.inc();
+      console.warn('Blockchain purchase recording failed — saved to DB only:', chainErr.message);
+    }
+
+    res.json({
+      success: true,
+      chainRecorded,
+      purchase,
+      blockchain: blockchainResult,
+      message: chainRecorded
+        ? `Successfully purchased ${product.name}! Blockchain receipt recorded.`
+        : `Purchased ${product.name} (saved to DB; blockchain unavailable).`,
+    });
+  } catch (error) {
+    console.error('POST /api/customer/purchase error:', error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // ── START SERVER ──────────────────────────────────────────────
 
 app.listen(PORT, () => {

@@ -1,8 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { createClient } from '@/lib/supabase-browser'
-import { getAuditHistory } from '@/lib/api'
+import { getAuditHistory, getCustomerPurchases } from '@/lib/api'
 import DashboardShell from '@/components/DashboardShell'
 
 export default function CustomerPurchasesPage() {
@@ -11,24 +10,15 @@ export default function CustomerPurchasesPage() {
   const [receipt, setReceipt] = useState<any[] | null>(null)
   const [receiptKey, setReceiptKey] = useState<string | null>(null)
   const [receiptLoading, setReceiptLoading] = useState(false)
-  const supabase = createClient()
 
   useEffect(() => {
     async function load() {
-      const { data: { user } } = await supabase.auth.getUser()
-      if (!user) {
+      try {
+        const res = await getCustomerPurchases()
+        if (res.success) setPurchases(res.purchases || [])
+      } finally {
         setLoading(false)
-        return
       }
-
-      const { data } = await supabase
-        .from('purchases')
-        .select('*, products(name, version), vendors(company_name)')
-        .eq('customer_id', user.id)
-        .order('created_at', { ascending: false })
-
-      setPurchases(data || [])
-      setLoading(false)
     }
     load()
   }, [])

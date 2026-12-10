@@ -1,8 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { createClient } from '@/lib/supabase-browser'
-import { recordPurchaseOnBlockchain } from '@/lib/api'
+import { createCustomerPurchase, getCustomerProducts } from '@/lib/api'
 import DashboardShell from '@/components/DashboardShell'
 import StatusBadge from '@/components/StatusBadge'
 
@@ -11,17 +10,19 @@ export default function BrowseProductsPage() {
   const [loading, setLoading] = useState(true)
   const [purchasing, setPurchasing] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState('')
-  const supabase = createClient()
+  const [errorMsg, setErrorMsg] = useState('')
 
   useEffect(() => {
     async function load() {
-      const { data } = await supabase
-        .from('products')
-        .select('*, vendors(company_name)')
-        .in('status', ['approved', 'compliant'])
-        .order('created_at', { ascending: false })
-      setProducts(data || [])
-      setLoading(false)
+      try {
+        const res = await getCustomerProducts()
+        if (!res.success) throw new Error(res.error || 'Failed to load verified products')
+        setProducts(res.products || [])
+      } catch (err: unknown) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load verified products')
+      } finally {
+        setLoading(false)
+      }
     }
     load()
   }, [])
@@ -29,41 +30,19 @@ export default function BrowseProductsPage() {
   async function handleBuy(product: any) {
     setPurchasing(product.id)
     setSuccessMsg('')
+    setErrorMsg('')
     try {
-      const { data: { user } } = await supabase.auth.getUser()
-      if (!user) throw new Error('Not logged in')
+      const res = await createCustomerPurchase(product.id)
+      if (!res.success) throw new Error(res.error || 'Purchase failed')
 
-      // Create purchase in Supabase
-      const { data: purchase, error } = await supabase
-        .from('purchases')
-        .insert({
-          customer_id: user.id,
-          product_id: product.id,
-          vendor_id: product.vendor_id,
-          amount: product.price,
-        })
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-
-      // Record on blockchain
-      try {
-        await recordPurchaseOnBlockchain(
-          user.id,
-          product.id,
-          product.vendor_id,
-          product.price,
-          purchase.id
-        )
-      } catch {
-        console.warn('Blockchain unavailable — purchase saved to DB only')
-      }
-
-      setSuccessMsg(`Successfully purchased ${product.name}! Check My Purchases for blockchain receipt.`)
+      setSuccessMsg(
+        res.chainRecorded
+          ? `Successfully purchased ${product.name}! Check My Purchases for blockchain receipt.`
+          : `Purchased ${product.name} (saved to DB; blockchain receipt pending).`
+      )
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Purchase failed'
-      alert(message)
+      setErrorMsg(message)
     } finally {
       setPurchasing(null)
     }
@@ -80,6 +59,11 @@ export default function BrowseProductsPage() {
         {successMsg && (
           <div className="bg-green-50 border border-green-200 text-green-700 text-sm px-4 py-3 rounded-lg mb-6">
             {successMsg}
+          </div>
+        )}
+        {errorMsg && (
+          <div className="bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3 rounded-lg mb-6">
+            {errorMsg}
           </div>
         )}
 

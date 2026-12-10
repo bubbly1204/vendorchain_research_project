@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase-browser'
+import { getCustomerProducts, getCustomerPurchases } from '@/lib/api'
 import DashboardShell from '@/components/DashboardShell'
 import Link from 'next/link'
 
@@ -23,23 +24,19 @@ export default function CustomerDashboard() {
           .select('full_name')
           .eq('id', user.id)
           .single()
-        if (!cancelled) setUserName(profile?.full_name || 'Customer')
+        if (!cancelled) setUserName(profile?.full_name || user.user_metadata?.full_name || 'Customer')
 
-        const { count: productCount } = await supabase
-          .from('products')
-          .select('*', { count: 'exact', head: true })
-          .in('status', ['approved', 'compliant'])
+        const [productsRes, purchasesRes] = await Promise.all([
+          getCustomerProducts(),
+          getCustomerPurchases(),
+        ])
 
-        const { data: purchases } = await supabase
-          .from('purchases')
-          .select('*, products(name, version)')
-          .eq('customer_id', user.id)
-          .order('created_at', { ascending: false })
-          .limit(5)
+        const productList = productsRes.success ? productsRes.products || [] : []
+        const purchaseList = purchasesRes.success ? purchasesRes.purchases || [] : []
 
         if (!cancelled) {
-          setStats({ totalProducts: productCount || 0, myPurchases: purchases?.length || 0 })
-          setRecentPurchases(purchases || [])
+          setStats({ totalProducts: productList.length, myPurchases: purchaseList.length })
+          setRecentPurchases(purchaseList.slice(0, 5))
         }
       } catch {
         // non-blocking — keep defaults

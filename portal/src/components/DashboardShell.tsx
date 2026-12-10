@@ -2,6 +2,7 @@
 
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
+import { useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase-browser'
 
 interface NavItem {
@@ -22,17 +23,20 @@ const navItems: Record<string, NavItem[]> = {
     { label: 'My Products', href: '/vendor/products', icon: '📦' },
     { label: 'Upload Product', href: '/vendor/upload', icon: '⬆' },
     { label: 'Submissions', href: '/vendor/submissions', icon: '📋' },
+    { label: 'Profile', href: '/vendor/profile', icon: '👤' },
   ],
   customer: [
     { label: 'Dashboard', href: '/customer/dashboard', icon: '▦' },
     { label: 'Browse Products', href: '/customer/products', icon: '🛒' },
     { label: 'My Purchases', href: '/customer/purchases', icon: '📦' },
+    { label: 'Profile', href: '/customer/profile', icon: '👤' },
   ],
   admin: [
     { label: 'Dashboard', href: '/admin/dashboard', icon: '▦' },
     { label: 'All Vendors', href: '/admin/vendors', icon: '🏭' },
     { label: 'Submissions', href: '/admin/submissions', icon: '📋' },
     { label: 'Audit Trail', href: '/admin/audit', icon: '🔍' },
+    { label: 'Profile', href: '/admin/profile', icon: '👤' },
   ],
 }
 
@@ -42,10 +46,41 @@ const roleColors: Record<string, string> = {
   admin: 'bg-red-600',
 }
 
+const GENERIC_NAMES = new Set(['Vendor', 'Customer', 'Admin', 'Loading...', 'User'])
+
 export default function DashboardShell({ children, role, userName }: DashboardShellProps) {
   const pathname = usePathname()
   const router = useRouter()
   const supabase = createClient()
+  const [resolvedName, setResolvedName] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (userName && !GENERIC_NAMES.has(userName)) {
+      setResolvedName(userName)
+      return
+    }
+    let cancelled = false
+    async function loadName() {
+      const { data: { user } } = await supabase.auth.getUser()
+      if (!user || cancelled) return
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('full_name')
+        .eq('id', user.id)
+        .maybeSingle()
+      if (!cancelled) {
+        const name = profile?.full_name || (user.user_metadata?.full_name as string | undefined)
+        if (name) setResolvedName(name)
+      }
+    }
+    loadName()
+    return () => { cancelled = true }
+  }, [userName, supabase])
+
+  const displayName =
+    userName && !GENERIC_NAMES.has(userName)
+      ? userName
+      : resolvedName || userName || 'User'
 
   async function handleLogout() {
     await supabase.auth.signOut()
@@ -84,19 +119,23 @@ export default function DashboardShell({ children, role, userName }: DashboardSh
         </nav>
 
         <div className="p-3 border-t border-gray-200">
-          <div className="flex items-center gap-2 px-3 py-2 mb-2">
+          <Link
+            href={`/${role}/profile`}
+            className="flex items-center gap-2 px-3 py-2 mb-2 rounded-lg hover:bg-gray-50 transition"
+            title="View Profile"
+          >
             <div className={`w-7 h-7 ${roleColors[role]} rounded-full flex items-center justify-center`}>
               <span className="text-white text-xs font-bold">
-                {(userName || role)[0].toUpperCase()}
+                {(displayName || role)[0].toUpperCase()}
               </span>
             </div>
             <div>
               <p className="text-xs font-medium text-gray-900 truncate w-28">
-                {userName || 'User'}
+                {displayName}
               </p>
               <p className="text-xs text-gray-500 capitalize">{role}</p>
             </div>
-          </div>
+          </Link>
           <button
             onClick={handleLogout}
             className="w-full text-left px-3 py-2 text-sm text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition"
