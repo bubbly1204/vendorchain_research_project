@@ -44,15 +44,20 @@ jobs:
         run: |
           echo "${{ secrets.COSIGN_PRIVATE_KEY }}" | base64 -d > /tmp/cosign.key
           echo "${{ secrets.COSIGN_PUBLIC_KEY }}" > /tmp/cosign.pub
+          if [ ! -s /tmp/cosign.key ] || [ ! -s /tmp/cosign.pub ]; then
+            echo "ERROR: COSIGN_PRIVATE_KEY or COSIGN_PUBLIC_KEY secret is missing or empty"
+            exit 1
+          fi
 
       - name: Sign SBOM
         env:
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          COSIGN_YES: "true"
         run: |
           cosign sign-blob \
+            --yes \
             --key /tmp/cosign.key \
             --bundle outputs/sbom.json.bundle \
-            --new-bundle-format \
             outputs/sbom.json
           echo "SBOM signed successfully"
 
@@ -162,6 +167,7 @@ jobs:
           echo "Pipeline result saved to Supabase — OPA result: $RESULT"
 
       - name: Clean up keys from runner
+        if: always()
         run: |
           rm -f /tmp/cosign.key /tmp/cosign.pub
           echo "Keys removed from runner"
